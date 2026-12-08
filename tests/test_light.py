@@ -648,3 +648,26 @@ async def test_lsc_rgbcct_light_turn_on_without_control_data():
     assert sent["20"] is True
     # brightness never goes below 1 %
     assert base64.b64decode(sent["61"]) == bytes([0, 0, 0, 20, 0, 1, 0])
+
+
+def test_lsc_rgbcct_light_reads_app_colour_mode():
+    """The Smart Life app sends colours with mode 2; same layout as mode 1."""
+    _, light = _lsc_light({"20": True, "61": _b64(0, 2, 0, 20, 0, 1, 14, 75, 98)})
+
+    assert light.color_mode == ColorMode.HS
+    assert light.hs_color == (270, 75)
+    assert light.brightness == 250
+    assert light.color_temp_kelvin is None
+
+
+@pytest.mark.asyncio
+async def test_lsc_rgbcct_light_brightness_after_app_colour():
+    """Brightness alone after an app colour keeps the hue, sends mode 1."""
+    mock_device, light = _lsc_light(
+        {"20": True, "61": _b64(0, 2, 0, 20, 0, 1, 14, 75, 98)}
+    )
+
+    await light.async_turn_on(brightness=128)
+
+    sent = mock_device.async_set_properties.call_args[0][0]
+    assert base64.b64decode(sent["61"]) == bytes([0, 1, 0, 20, 0, 1, 14, 75, 50])

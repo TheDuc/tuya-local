@@ -616,7 +616,7 @@ class LSCRGBCCTLight(TuyaLocalLight):
     The strip takes colour and white settings through one base64 data point
     (DP61). Its length depends on the mode:
 
-    colour (9 bytes): 00 01 00 14 00 HH HH SS VV
+    colour (9 bytes): 00 01 00 14 00 HH HH SS VV   (the app also uses mode 02)
         hue (2 bytes, 0-359), saturation (0-100), brightness (0-100)
     white (7 bytes):  00 00 00 14 00 BB TT
         brightness (0-100), colour temperature (0 = warm, 100 = cool)
@@ -626,7 +626,9 @@ class LSCRGBCCTLight(TuyaLocalLight):
     """
 
     MODE_WHITE = 0x00
-    MODE_COLOUR = 0x01
+    MODE_COLOUR = 0x01  # sent by this integration
+    # The Smart Life app also sends mode 0x02 for colours, same layout
+    COLOUR_MODES = (0x01, 0x02)
     WHITE_LENGTH = 7
     COLOUR_LENGTH = 9
     DEFAULT_HEADER = bytes([0x00, 0x00, 0x00, 0x14, 0x00])
@@ -647,7 +649,7 @@ class LSCRGBCCTLight(TuyaLocalLight):
         data = self._control_data_dps.decoded_value(self._device)
         if not data:
             return None
-        if len(data) >= self.COLOUR_LENGTH and data[1] == self.MODE_COLOUR:
+        if len(data) >= self.COLOUR_LENGTH and data[1] in self.COLOUR_MODES:
             return data
         if len(data) >= self.WHITE_LENGTH and data[1] == self.MODE_WHITE:
             return data
@@ -674,7 +676,7 @@ class LSCRGBCCTLight(TuyaLocalLight):
         data = self._control_data()
         if data is None:
             return ColorMode.UNKNOWN
-        if data[1] == self.MODE_COLOUR:
+        if data[1] in self.COLOUR_MODES:
             return ColorMode.HS
         return ColorMode.COLOR_TEMP
 
@@ -684,7 +686,7 @@ class LSCRGBCCTLight(TuyaLocalLight):
         data = self._control_data()
         if data is None:
             return None
-        if data[1] == self.MODE_COLOUR:
+        if data[1] in self.COLOUR_MODES:
             return round(data[8] * 255 / 100)
         return round(data[5] * 255 / 100)
 
@@ -703,7 +705,7 @@ class LSCRGBCCTLight(TuyaLocalLight):
     def hs_color(self):
         """Get the current hs color of the light."""
         data = self._control_data()
-        if data is None or data[1] != self.MODE_COLOUR:
+        if data is None or data[1] not in self.COLOUR_MODES:
             return None
         return ((data[5] << 8) | data[6], data[7])
 
@@ -758,7 +760,7 @@ class LSCRGBCCTLight(TuyaLocalLight):
 
         elif ATTR_BRIGHTNESS in params:
             brightness = params[ATTR_BRIGHTNESS]
-            if data is not None and data[1] == self.MODE_COLOUR:
+            if data is not None and data[1] in self.COLOUR_MODES:
                 packet = self._colour_packet(data, self.hs_color, brightness)
             else:
                 packet = self._white_packet(
