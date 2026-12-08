@@ -611,14 +611,58 @@ class TuyaLocalLight(TuyaLocalEntity, LightEntity):
 
 
 class LSCRGBCCTLight(TuyaLocalLight):
-    """Representation of LSC RGB+CCT LED strip."""
+    """Representation of LSC RGB+CCT LED strip.
+
+    The strip takes colour and white settings through one base64 data point
+    (DP61). Its length depends on the mode:
+
+    colour (9 bytes): 00 01 00 14 00 HH HH SS VV
+        hue (2 bytes, 0-359), saturation (0-100), brightness (0-100)
+    white (7 bytes):  00 00 00 14 00 BB TT
+        brightness (0-100), colour temperature (0 = warm, 100 = cool)
+
+    The strip accepts a 9-byte white packet, but reports the 7-byte form a
+    few seconds later, so both lengths must be read.
+    """
+
+    MODE_WHITE = 0x00
+    MODE_COLOUR = 0x01
+    WHITE_LENGTH = 7
+    COLOUR_LENGTH = 9
+    DEFAULT_HEADER = bytes([0x00, 0x00, 0x00, 0x14, 0x00])
+    MIN_KELVIN = 2700
+    MAX_KELVIN = 6500
 
     def __init__(self, device: TuyaLocalDevice, config: TuyaEntityConfig):
         super().__init__(device, config)
         self._control_data_dps = config.find_dps("control_data")
-        self._attr_min_color_temp_kelvin = 2700
-        self._attr_max_color_temp_kelvin = 6500
+        self._attr_min_color_temp_kelvin = self.MIN_KELVIN
+        self._attr_max_color_temp_kelvin = self.MAX_KELVIN
         self._attr_supported_color_modes = {ColorMode.COLOR_TEMP, ColorMode.HS}
+
+    def _control_data(self):
+        """Return the current DP61 bytes, or None if missing or too short."""
+        if not self._control_data_dps:
+            return None
+        data = self._control_data_dps.decoded_value(self._device)
+        if not data:
+            return None
+        if len(data) >= self.COLOUR_LENGTH and data[1] == self.MODE_COLOUR:
+            return data
+        if len(data) >= self.WHITE_LENGTH and data[1] == self.MODE_WHITE:
+            return data
+        return None
+
+    def _header(self, data):
+        """Bytes 0-4 of a packet, keeping the device's own values if known."""
+        if data:
+            return bytes(data[0:5])
+        return self.DEFAULT_HEADER
+
+    @staticmethod
+    def _percent(brightness):
+        """HA brightness (0-255) to device percent (1-100)."""
+        return max(1, min(100, round(brightness * 100 / 255)))
 
     @property
     def supported_color_modes(self):
@@ -627,98 +671,108 @@ class LSCRGBCCTLight(TuyaLocalLight):
     @property
     def color_mode(self):
         """Return the color mode of the light."""
-        if self._control_data_dps:
-            data = self._control_data_dps.decoded_value(self._device)
-            if data and len(data) >= 2:
-                mode = data[1]
-                if mode == 0x01:
-                    return ColorMode.HS
-                elif mode == 0x00:
-                    return ColorMode.COLOR_TEMP
-        return ColorMode.UNKNOWN
+        data = self._control_data()
+        if data is None:
+            return ColorMode.UNKNOWN
+        if data[1] == self.MODE_COLOUR:
+            return ColorMode.HS
+        return ColorMode.COLOR_TEMP
 
     @property
     def brightness(self):
         """Get the current brightness of the light."""
-        if self._control_data_dps:
-            data = self._control_data_dps.decoded_value(self._device)
-            if data and len(data) >= 9:
-                mode = data[1]
-                if mode == 0x01:
-                    return round(data[8] * 255 / 100)
-                elif mode == 0x00:
-                    return round(data[5] * 255 / 100)
-        return None
+        data = self._control_data()
+        if data is None:
+            return None
+        if data[1] == self.MODE_COLOUR:
+            return round(data[8] * 255 / 100)
+        return round(data[5] * 255 / 100)
 
     @property
     def color_temp_kelvin(self):
         """Return the color temperature in kelvin."""
-        if self.color_mode == ColorMode.COLOR_TEMP and self._control_data_dps:
-            data = self._control_data_dps.decoded_value(self._device)
-            if data and len(data) >= 9:
-                ct_percent = data[6]
-                return round(2700 + (ct_percent / 100) * (6500 - 2700))
-        return None
+        data = self._control_data()
+        if data is None or data[1] != self.MODE_WHITE:
+            return None
+        ct_percent = min(100, data[6])
+        return round(
+            self.MIN_KELVIN + ct_percent / 100 * (self.MAX_KELVIN - self.MIN_KELVIN)
+        )
 
     @property
     def hs_color(self):
         """Get the current hs color of the light."""
-        if self.color_mode == ColorMode.HS and self._control_data_dps:
-            data = self._control_data_dps.decoded_value(self._device)
-            if data and len(data) >= 9:
-                h = (data[5] << 8) | data[6]
-                s = data[7]
-                return (h, s)
-        return None
+        data = self._control_data()
+        if data is None or data[1] != self.MODE_COLOUR:
+            return None
+        return ((data[5] << 8) | data[6], data[7])
+
+    def _colour_packet(self, data, hs, brightness):
+        """Build a 9-byte colour packet."""
+        header = self._header(data)
+        h = int(hs[0]) % 360
+        s = max(0, min(100, int(hs[1])))
+        return bytes(
+            [
+                header[0],
+                self.MODE_COLOUR,
+                *header[2:5],
+                (h >> 8) & 0xFF,
+                h & 0xFF,
+                s,
+                self._percent(brightness),
+            ]
+        )
+
+    def _white_packet(self, data, kelvin, brightness):
+        """Build a 7-byte white packet."""
+        header = self._header(data)
+        ct = round(
+            (kelvin - self.MIN_KELVIN) / (self.MAX_KELVIN - self.MIN_KELVIN) * 100
+        )
+        ct = max(0, min(100, ct))
+        return bytes(
+            [
+                header[0],
+                self.MODE_WHITE,
+                *header[2:5],
+                self._percent(brightness),
+                ct,
+            ]
+        )
 
     async def async_turn_on(self, **params):
         """Turn on the light with specified parameters."""
-        if not self._control_data_dps:
-            return
+        data = self._control_data()
+        packet = None
 
-        current_data = self._control_data_dps.decoded_value(self._device)
-        if not current_data or len(current_data) < 9:
-            current_data = bytearray(
-                [0x00, 0x00, 0x00, 0x14, 0x00, 0x64, 0x64, 0x64, 0x64]
-            )
-
-        new_data = bytearray(current_data)
-
-        if not params:
-            pass
-        elif ATTR_HS_COLOR in params:
-            new_data[1] = 0x01
-            hs = params[ATTR_HS_COLOR]
+        if ATTR_HS_COLOR in params:
             brightness = params.get(ATTR_BRIGHTNESS, self.brightness or 255)
-            h = int(hs[0])
-            s = int(hs[1])
-            v = int(brightness * 100 / 255)
-            new_data[5] = (h >> 8) & 0xFF
-            new_data[6] = h & 0xFF
-            new_data[7] = s
-            new_data[8] = v
+            packet = self._colour_packet(data, params[ATTR_HS_COLOR], brightness)
 
         elif ATTR_COLOR_TEMP_KELVIN in params:
-            new_data[1] = 0x00
-            color_temp = params[ATTR_COLOR_TEMP_KELVIN]
             brightness = params.get(ATTR_BRIGHTNESS, self.brightness or 255)
-            ct_percent = round((color_temp - 2700) / (6500 - 2700) * 100)
-            ct_percent = max(0, min(100, ct_percent))
-            b_percent = round(brightness * 100 / 255)
-            new_data[5] = b_percent
-            new_data[6] = ct_percent
+            packet = self._white_packet(
+                data, params[ATTR_COLOR_TEMP_KELVIN], brightness
+            )
 
         elif ATTR_BRIGHTNESS in params:
             brightness = params[ATTR_BRIGHTNESS]
-            b_percent = round(brightness * 100 / 255)
-            if new_data[1] == 0x01:
-                new_data[8] = b_percent
+            if data is not None and data[1] == self.MODE_COLOUR:
+                packet = self._colour_packet(data, self.hs_color, brightness)
             else:
-                new_data[5] = b_percent
+                packet = self._white_packet(
+                    data, self.color_temp_kelvin or self.MAX_KELVIN, brightness
+                )
 
-        encoded_data = self._control_data_dps.encode_value(bytes(new_data))
-        settings = self._control_data_dps.get_values_to_set(self._device, encoded_data)
+        settings = {}
+        if packet is not None and self._control_data_dps:
+            settings = self._control_data_dps.get_values_to_set(
+                self._device, self._control_data_dps.encode_value(packet)
+            )
 
+        # Without colour or brightness, only switch on: the strip keeps its
+        # last colour/white setting itself.
         if self._switch_dps and not self.is_on:
             settings.update(
                 self._switch_dps.get_values_to_set(self._device, True, settings)

@@ -536,6 +536,115 @@ async def test_lsc_rgbcct_light_turn_on_color_temp():
     mock_device.async_set_properties.assert_called_once()
     sent = mock_device.async_set_properties.call_args[0][0]
     decoded = base64.b64decode(sent["61"])
-    assert decoded[1] == 0x00
-    assert decoded[5] == 100
-    assert decoded[6] == 50
+    assert decoded == bytes([0x00, 0x00, 0x00, 0x14, 0x00, 100, 50])
+
+
+def _lsc_light(dps):
+    mock_device = AsyncMock()
+    mock_device.get_property = Mock(side_effect=lambda arg: dps.get(arg))
+    return mock_device, LSCRGBCCTLight(mock_device, _lsc_rgbcct_light_config())
+
+
+def _b64(*values):
+    return base64.b64encode(bytes(values)).decode("ascii")
+
+
+def test_lsc_rgbcct_light_reads_short_white_packet():
+    """The strip reports white mode as 7 bytes: brightness, colour temp."""
+    _, light = _lsc_light({"20": True, "61": _b64(0, 0, 0, 20, 0, 50, 0)})
+
+    assert light.color_mode == ColorMode.COLOR_TEMP
+    assert light.brightness == 128
+    assert light.color_temp_kelvin == 2700
+    assert light.hs_color is None
+
+
+def test_lsc_rgbcct_light_reads_cool_white_packet():
+    """Colour temperature 100 % is the coolest white."""
+    _, light = _lsc_light({"20": True, "61": _b64(0, 0, 0, 20, 0, 10, 100)})
+
+    assert light.brightness == 26
+    assert light.color_temp_kelvin == 6500
+
+
+def test_lsc_rgbcct_light_ignores_truncated_packets():
+    """A colour packet shorter than 9 bytes, or a white one shorter than 7,
+    is not decoded."""
+    _, light = _lsc_light({"20": True, "61": _b64(0, 1, 0, 20, 0, 0, 240)})
+    assert light.color_mode == ColorMode.UNKNOWN
+    assert light.brightness is None
+    assert light.hs_color is None
+
+    _, light = _lsc_light({"20": True, "61": _b64(0, 0, 0, 20, 0, 50)})
+    assert light.color_mode == ColorMode.UNKNOWN
+    assert light.color_temp_kelvin is None
+
+
+@pytest.mark.asyncio
+async def test_lsc_rgbcct_light_turn_on_without_settings_only_switches_on():
+    """Turning on without settings keeps the strip's own last setting."""
+    mock_device, light = _lsc_light({"20": False, "61": _b64(0, 0, 0, 20, 0, 50, 0)})
+
+    await light.async_turn_on()
+
+    mock_device.async_set_properties.assert_called_once_with({"20": True})
+
+
+@pytest.mark.asyncio
+async def test_lsc_rgbcct_light_turn_on_without_settings_when_on():
+    """Turning on an already-on strip without settings sends nothing."""
+    mock_device, light = _lsc_light({"20": True, "61": _b64(0, 0, 0, 20, 0, 50, 0)})
+
+    await light.async_turn_on()
+
+    mock_device.async_set_properties.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_lsc_rgbcct_light_brightness_in_white_mode():
+    """Brightness alone in white mode keeps the colour temperature."""
+    mock_device, light = _lsc_light({"20": True, "61": _b64(0, 0, 0, 20, 0, 100, 100)})
+
+    await light.async_turn_on(brightness=128)
+
+    sent = mock_device.async_set_properties.call_args[0][0]
+    assert base64.b64decode(sent["61"]) == bytes([0, 0, 0, 20, 0, 50, 100])
+    assert "20" not in sent
+
+
+@pytest.mark.asyncio
+async def test_lsc_rgbcct_light_brightness_in_colour_mode():
+    """Brightness alone in colour mode keeps hue and saturation."""
+    mock_device, light = _lsc_light(
+        {"20": True, "61": _b64(0, 1, 0, 20, 0, 0, 240, 100, 100)}
+    )
+
+    await light.async_turn_on(brightness=128)
+
+    sent = mock_device.async_set_properties.call_args[0][0]
+    assert base64.b64decode(sent["61"]) == bytes([0, 1, 0, 20, 0, 0, 240, 100, 50])
+
+
+@pytest.mark.asyncio
+async def test_lsc_rgbcct_light_colour_from_short_white_packet():
+    """Switching from a 7-byte white packet to colour sends 9 bytes."""
+    mock_device, light = _lsc_light({"20": True, "61": _b64(0, 0, 0, 20, 0, 50, 0)})
+
+    await light.async_turn_on(hs_color=(300, 80))
+
+    sent = mock_device.async_set_properties.call_args[0][0]
+    # brightness is kept from the white setting (50 %)
+    assert base64.b64decode(sent["61"]) == bytes([0, 1, 0, 20, 0, 1, 44, 80, 50])
+
+
+@pytest.mark.asyncio
+async def test_lsc_rgbcct_light_turn_on_without_control_data():
+    """Without any DP61 value yet, a default header is used."""
+    mock_device, light = _lsc_light({"20": False})
+
+    await light.async_turn_on(color_temp_kelvin=2700, brightness=1)
+
+    sent = mock_device.async_set_properties.call_args[0][0]
+    assert sent["20"] is True
+    # brightness never goes below 1 %
+    assert base64.b64decode(sent["61"]) == bytes([0, 0, 0, 20, 0, 1, 0])
