@@ -433,6 +433,18 @@ def _lsc_rgbcct_light_config():
                         {"name": "brightness_value", "bytes": 1},
                     ],
                 },
+                {
+                    "id": "21",
+                    "name": "work_mode",
+                    "type": "string",
+                    "optional": True,
+                },
+                {
+                    "id": "24",
+                    "name": "colour_data",
+                    "type": "hex",
+                    "optional": True,
+                },
             ],
         },
     )
@@ -671,3 +683,62 @@ async def test_lsc_rgbcct_light_brightness_after_app_colour():
 
     sent = mock_device.async_set_properties.call_args[0][0]
     assert base64.b64decode(sent["61"]) == bytes([0, 1, 0, 20, 0, 1, 14, 75, 50])
+
+
+def test_lsc_rgbcct_light_white_state_from_status_dps():
+    """Without DP61 (after a restart), white state comes from DP21 + DP24."""
+    _, light = _lsc_light({"20": True, "21": "white", "24": "01f400000000"})
+
+    assert light.color_mode == ColorMode.COLOR_TEMP
+    assert light.brightness == 128
+    assert light.color_temp_kelvin == 2700
+
+
+def test_lsc_rgbcct_light_colour_state_from_status_dps():
+    """Without DP61, colour state comes from DP21 + DP24 (h, s, v)."""
+    _, light = _lsc_light({"20": True, "21": "colour", "24": "010e02ee03d4"})
+
+    assert light.color_mode == ColorMode.HS
+    assert light.hs_color == (270, 75)
+    assert light.brightness == 250
+
+
+def test_lsc_rgbcct_light_hue_360_from_status_dps():
+    """Tuya hue runs 0-360; 360 is red, the same as 0."""
+    _, light = _lsc_light({"20": True, "21": "colour", "24": "016803e803e8"})
+
+    assert light.hs_color == (0, 100)
+
+
+def test_lsc_rgbcct_light_dp61_wins_over_status_dps():
+    """When DP61 is known it is used, not DP21/DP24."""
+    _, light = _lsc_light(
+        {
+            "20": True,
+            "21": "white",
+            "24": "03e803e80000",
+            "61": _b64(0, 0, 0, 20, 0, 50, 0),
+        }
+    )
+
+    assert light.brightness == 128
+    assert light.color_temp_kelvin == 2700
+
+
+def test_lsc_rgbcct_light_scene_mode_is_unknown():
+    """Scene and music modes have no colour state."""
+    _, light = _lsc_light({"20": True, "21": "scene", "24": "007803e803e8"})
+
+    assert light.color_mode == ColorMode.UNKNOWN
+    assert light.brightness is None
+
+
+@pytest.mark.asyncio
+async def test_lsc_rgbcct_light_brightness_from_status_dps():
+    """Brightness alone after a restart keeps the white from DP21 + DP24."""
+    mock_device, light = _lsc_light({"20": True, "21": "white", "24": "03e803e80000"})
+
+    await light.async_turn_on(brightness=128)
+
+    sent = mock_device.async_set_properties.call_args[0][0]
+    assert base64.b64decode(sent["61"]) == bytes([0, 0, 0, 20, 0, 50, 100])

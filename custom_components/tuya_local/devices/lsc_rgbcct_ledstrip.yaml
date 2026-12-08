@@ -31,6 +31,16 @@ entities:
             bytes: 1
           - name: brightness_value
             bytes: 1
+      # The strip leaves DP61 out of its status; DP21 and DP24 let the
+      # light show its state after a restart, until DP61 is reported.
+      - id: 21
+        name: work_mode
+        type: string
+        optional: true
+      - id: 24
+        name: colour_data
+        type: hex
+        optional: true
   - entity: time
     translation_key: timer
     category: config

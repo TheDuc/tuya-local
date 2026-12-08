@@ -623,6 +623,12 @@ class LSCRGBCCTLight(TuyaLocalLight):
 
     The strip accepts a 9-byte white packet, but reports the 7-byte form a
     few seconds later, so both lengths must be read.
+
+    The strip leaves DP61 out of its status, so after a restart or reconnect
+    the state is rebuilt from DP21 (work_mode: white/colour) and DP24
+    (colour_data, hex): colour HHHH SSSS VVVV (hue 0-360, saturation and
+    value 0-1000) or white BBBB TTTT 0000 (brightness and temperature
+    0-1000), until the strip reports DP61 again.
     """
 
     MODE_WHITE = 0x00
@@ -638,21 +644,46 @@ class LSCRGBCCTLight(TuyaLocalLight):
     def __init__(self, device: TuyaLocalDevice, config: TuyaEntityConfig):
         super().__init__(device, config)
         self._control_data_dps = config.find_dps("control_data")
+        self._work_mode_dps = config.find_dps("work_mode")
+        self._colour_data_dps = config.find_dps("colour_data")
         self._attr_min_color_temp_kelvin = self.MIN_KELVIN
         self._attr_max_color_temp_kelvin = self.MAX_KELVIN
         self._attr_supported_color_modes = {ColorMode.COLOR_TEMP, ColorMode.HS}
 
     def _control_data(self):
-        """Return the current DP61 bytes, or None if missing or too short."""
-        if not self._control_data_dps:
+        """Return the current DP61 bytes, or an equivalent packet rebuilt
+        from DP21/DP24, or None if neither is usable."""
+        data = None
+        if self._control_data_dps:
+            data = self._control_data_dps.decoded_value(self._device)
+        if data:
+            if len(data) >= self.COLOUR_LENGTH and data[1] in self.COLOUR_MODES:
+                return data
+            if len(data) >= self.WHITE_LENGTH and data[1] == self.MODE_WHITE:
+                return data
+        return self._status_data()
+
+    def _status_data(self):
+        """Rebuild a DP61-style packet from DP21 (mode) and DP24 (data)."""
+        if not self._work_mode_dps or not self._colour_data_dps:
             return None
-        data = self._control_data_dps.decoded_value(self._device)
-        if not data:
+        mode = self._work_mode_dps.get_value(self._device)
+        raw = self._colour_data_dps.decoded_value(self._device)
+        if not raw:
             return None
-        if len(data) >= self.COLOUR_LENGTH and data[1] in self.COLOUR_MODES:
-            return data
-        if len(data) >= self.WHITE_LENGTH and data[1] == self.MODE_WHITE:
-            return data
+        if mode == "colour" and len(raw) >= 6:
+            h = int.from_bytes(raw[0:2], "big") % 360  # Tuya hue is 0-360
+            s = min(100, round(int.from_bytes(raw[2:4], "big") / 10))
+            v = min(100, round(int.from_bytes(raw[4:6], "big") / 10))
+            return self.DEFAULT_HEADER[0:1] + bytes(
+                [self.MODE_COLOUR, *self.DEFAULT_HEADER[2:5], h >> 8, h & 0xFF, s, v]
+            )
+        if mode == "white" and len(raw) >= 4:
+            b = min(100, round(int.from_bytes(raw[0:2], "big") / 10))
+            t = min(100, round(int.from_bytes(raw[2:4], "big") / 10))
+            return self.DEFAULT_HEADER[0:1] + bytes(
+                [self.MODE_WHITE, *self.DEFAULT_HEADER[2:5], b, t]
+            )
         return None
 
     def _header(self, data):
