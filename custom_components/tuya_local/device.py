@@ -11,10 +11,10 @@ import tinytuya
 from homeassistant.const import (
     CONF_HOST,
     CONF_NAME,
-    EVENT_HOMEASSISTANT_STARTED,
     EVENT_HOMEASSISTANT_STOP,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.start import async_at_started
 
 from .const import (
     API_PROTOCOL_VERSIONS,
@@ -125,7 +125,7 @@ class TuyaLocalDevice(object):
                             "tuyadevice": self._api,
                             "tuyadevicelock": self._api_lock,
                         }
-        except Exception as e:
+        except BaseException as e:
             _LOGGER.error(
                 "%s: %s while initialising device %s",
                 type(e).__name__,
@@ -209,15 +209,8 @@ class TuyaLocalDevice(object):
     def start(self):
         if self._hass.is_stopping:
             return
-        elif self._hass.is_running:
-            if self._startup_listener:
-                self._startup_listener()
-                self._startup_listener = None
-            self.actually_start()
         else:
-            self._startup_listener = self._hass.bus.async_listen_once(
-                EVENT_HOMEASSISTANT_STARTED, self.actually_start
-            )
+            self._startup_listener = async_at_started(self._hass, self.actually_start)
 
     async def async_stop(self, event=None):
         _LOGGER.debug("Stopping monitor loop for %s", self.name)
@@ -225,12 +218,18 @@ class TuyaLocalDevice(object):
         self._children.clear()
         self._force_dps.clear()
         if self._refresh_task:
+            # Prevent any internal tinytuya retries
+            self._api.set_socketRetryLimit(0)
             self._api.set_socketPersistent(False)
             if self._api.parent:
+                self._api.parent.set_socketRetryLimit(0)
                 self._api.parent.set_socketPersistent(False)
             await self._refresh_task
         _LOGGER.debug("Monitor loop for %s stopped", self.name)
         self._refresh_task = None
+        if self._startup_listener:
+            self._startup_listener()
+            self._startup_listener = None
 
     def register_entity(self, entity):
         # If this is the first child entity to register, and HA is still
@@ -277,7 +276,7 @@ class TuyaLocalDevice(object):
                         # let entities trigger off poll contents directly
                         try:
                             entity.on_receive(poll, full_poll)
-                        except Exception as e:
+                        except BaseException as e:
                             # Don't let exceptions thrown by the entities interrupt the communication loop
                             # Just log them and move on.
                             _LOGGER.exception(
@@ -286,6 +285,7 @@ class TuyaLocalDevice(object):
                                 entity.entity_id,
                                 e,
                             )
+
                         # clear non-persistant dps that were not in a full poll
                         if full_poll:
                             for dp in entity._config.dps():
@@ -300,7 +300,7 @@ class TuyaLocalDevice(object):
                     )
             _LOGGER.warning("%s receive loop has terminated", self.name)
 
-        except Exception as t:
+        except BaseException as t:
             _LOGGER.exception(
                 "%s receive loop terminated by exception %s", self.name, t
             )
@@ -405,7 +405,8 @@ class TuyaLocalDevice(object):
                     force_backoff = True
                     poll = None
 
-                if poll:
+                # Skip processing any response if the device has been stopped while waiting for the response.
+                if poll and self._running:
                     if "Err" in poll:
                         # Limit disconnects to the errors that are caused low level
                         # communication problems
@@ -448,7 +449,7 @@ class TuyaLocalDevice(object):
                 if self._api.parent:
                     self._api.parent.set_socketPersistent(False)
                 raise
-            except Exception as t:
+            except BaseException as t:
                 _LOGGER.exception(
                     "%s receive loop error %s:%s",
                     self.name,
@@ -463,7 +464,8 @@ class TuyaLocalDevice(object):
 
             if not self.has_returned_state or wifi_api.socket is None:
                 force_backoff = True
-            await asyncio.sleep(5 if force_backoff else 0.1)
+            if self._running:
+                await asyncio.sleep(5 if force_backoff else 0.1)
 
         # Close the persistent connection when exiting the loop
         self._api.set_socketPersistent(False)
@@ -705,7 +707,7 @@ class TuyaLocalDevice(object):
                     self._api_protocol_working = True
                     self._api_working_protocol_failures = 0
                     return retval
-            except Exception as e:
+            except BaseException as e:
                 _LOGGER.debug(
                     "Retrying after exception %s %s (%d/%d)",
                     type(e).__name__,
