@@ -699,6 +699,7 @@ Humidifer can also cover dehumidifiers (use class to specify which).
     calculated based on which of the above dps are available.
 - **effect** (optional, mapping of strings): a dp to control effects / presets supported by the light.
    Note: If the light mixes in color modes in the same dp, `color_mode` should be used instead. If the light contains both a separate dp for effects/scenes/presets and a mix of color_modes and effects (commonly scene and music) in the `color_mode` dp, then a separate select entity should be used for the dedicated dp to ensure the effects from `color_mode` are selectable. If there is no (or read-only) switch and no brightness dp, then the "off" effect will be used to turn off the light, and a default option should be marked for turning on the light with no parameters.
+- **paint_data** (optional, base64): a Dreamlight style paint data dp (typically dp 61) that sets both colour and white: 9 bytes `00 01 00 14 00 HH HH SS VV` for colour (hue 0-359, saturation and brightness 0-100) or 7 bytes `00 00 00 14 00 BB TT` for white (brightness and colour temperature 0-100, mapped to 2700-6500K). Use it for lights that ignore separate brightness and color_temp dps in white mode, such as the LSC RGBIC+CCTIC LED strip. Colour and white are then set through this dp only. When the device has not reported it, the state is read from the **color_mode** (`white`/`colour`) and **rgbhsv** dps, where white is reported as brightness, colour temperature, `0000` (0-1000 each).
 
 ### `lock`
 

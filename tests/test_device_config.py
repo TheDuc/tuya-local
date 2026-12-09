@@ -237,7 +237,12 @@ KNOWN_DPS = {
     "lawn_mower": {"required": ["activity", "command"], "optional": []},
     "light": {
         "required": [{"or": ["switch", "brightness", "effect"]}],
-        "optional": ["color_mode", "color_temp", {"xor": ["rgbhsv", "named_color"]}],
+        "optional": [
+            "color_mode",
+            "color_temp",
+            {"xor": ["rgbhsv", "named_color"]},
+            "paint_data",
+        ],
     },
     "lock": {
         "required": [],

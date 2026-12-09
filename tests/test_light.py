@@ -1,8 +1,10 @@
 """Tests for the light entity."""
 
+import base64
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from homeassistant.components.light import ColorMode
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.tuya_local.const import (
@@ -11,8 +13,16 @@ from custom_components.tuya_local.const import (
     CONF_TYPE,
     DOMAIN,
 )
-from custom_components.tuya_local.helpers.device_config import TuyaEntityConfig
-from custom_components.tuya_local.light import TuyaLocalLight, async_setup_entry
+from custom_components.tuya_local.helpers.device_config import (
+    TuyaEntityConfig,
+    get_config,
+)
+from custom_components.tuya_local.light import (
+    LSCRGBCCTLight,
+    TuyaLocalLight,
+    _light_for_config,
+    async_setup_entry,
+)
 
 
 @pytest.mark.asyncio
@@ -402,3 +412,344 @@ async def test_rgbhsv_invalid_colour_does_not_break_state_or_turn_on(
     dps["1"] = False
     await light.async_turn_on(hs_color=(0, 100), brightness=255)
     mock_device.async_set_properties.assert_called_once_with({"1": True})
+
+
+def _lsc_rgbcct_light_config():
+    """The light entity from the real LSC strip config."""
+    cfg = get_config("lsc_rgbcct_ledstrip")
+    return next(e for e in cfg.all_entities() if e.entity == "light")
+
+
+@pytest.mark.asyncio
+async def test_init_entry_lsc_rgbcct_ledstrip(hass):
+    """Test the LSC RGB+CCT LED strip uses a dedicated light class."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_TYPE: "lsc_rgbcct_ledstrip",
+            CONF_DEVICE_ID: "dummy",
+            CONF_PROTOCOL_VERSION: "auto",
+        },
+    )
+    m_add_entities = Mock()
+    m_device = AsyncMock()
+
+    hass.data[DOMAIN] = {}
+    hass.data[DOMAIN]["dummy"] = {}
+    hass.data[DOMAIN]["dummy"]["device"] = m_device
+
+    await async_setup_entry(hass, entry, m_add_entities)
+    assert type(hass.data[DOMAIN]["dummy"]["light"]) is LSCRGBCCTLight
+    m_add_entities.assert_called_once()
+
+
+def test_lsc_rgbcct_light_reads_hs_color():
+    """Test decoding HS color from DP61 paint data."""
+    mock_device = Mock()
+    payload = bytes([0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x5A, 0x32, 0x64])
+    dps = {
+        "20": True,
+        "61": base64.b64encode(payload).decode("ascii"),
+    }
+    mock_device.get_property.side_effect = lambda arg: dps.get(arg)
+    light = LSCRGBCCTLight(mock_device, _lsc_rgbcct_light_config())
+
+    assert light.color_mode == ColorMode.HS
+    assert light.hs_color == (90, 50)
+    assert light.brightness == 255
+
+
+def test_lsc_rgbcct_light_reads_color_temp():
+    """Test decoding white mode color temperature from DP61 paint data."""
+    mock_device = Mock()
+    payload = bytes([0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0x32, 0x00, 0x00])
+    dps = {
+        "20": True,
+        "61": base64.b64encode(payload).decode("ascii"),
+    }
+    mock_device.get_property.side_effect = lambda arg: dps.get(arg)
+    light = LSCRGBCCTLight(mock_device, _lsc_rgbcct_light_config())
+
+    assert light.color_mode == ColorMode.COLOR_TEMP
+    assert light.color_temp_kelvin == 4600
+    assert light.brightness == 255
+
+
+@pytest.mark.asyncio
+async def test_lsc_rgbcct_light_turn_on_hs():
+    """Test encoding HS color into DP61 paint data."""
+    mock_device = AsyncMock()
+    mock_device.get_property = Mock()
+    payload = bytes([0x00, 0x00, 0x00, 0x14, 0x00, 0x64, 0x64, 0x64, 0x64])
+    dps = {
+        "20": False,
+        "61": base64.b64encode(payload).decode("ascii"),
+    }
+    mock_device.get_property.side_effect = lambda arg: dps.get(arg)
+    light = LSCRGBCCTLight(mock_device, _lsc_rgbcct_light_config())
+
+    await light.async_turn_on(hs_color=(120, 75), brightness=128)
+
+    mock_device.async_set_properties.assert_called_once()
+    sent = mock_device.async_set_properties.call_args[0][0]
+    assert sent["20"] is True
+    decoded = base64.b64decode(sent["61"])
+    assert decoded[1] == 0x01
+    assert (decoded[5] << 8) | decoded[6] == 120
+    assert decoded[7] == 75
+    assert decoded[8] == 50
+
+
+@pytest.mark.asyncio
+async def test_lsc_rgbcct_light_turn_on_color_temp():
+    """Test encoding color temperature into DP61 paint data."""
+    mock_device = AsyncMock()
+    mock_device.get_property = Mock()
+    payload = bytes([0x00, 0x01, 0x00, 0x14, 0x00, 0x64, 0x64, 0x64, 0x64])
+    dps = {
+        "20": True,
+        "61": base64.b64encode(payload).decode("ascii"),
+    }
+    mock_device.get_property.side_effect = lambda arg: dps.get(arg)
+    light = LSCRGBCCTLight(mock_device, _lsc_rgbcct_light_config())
+
+    await light.async_turn_on(color_temp_kelvin=4600, brightness=255)
+
+    mock_device.async_set_properties.assert_called_once()
+    sent = mock_device.async_set_properties.call_args[0][0]
+    decoded = base64.b64decode(sent["61"])
+    assert decoded == bytes([0x00, 0x00, 0x00, 0x14, 0x00, 100, 50])
+
+
+def _lsc_light(dps):
+    mock_device = AsyncMock()
+    mock_device.get_property = Mock(side_effect=lambda arg: dps.get(arg))
+    return mock_device, LSCRGBCCTLight(mock_device, _lsc_rgbcct_light_config())
+
+
+def _b64(*values):
+    return base64.b64encode(bytes(values)).decode("ascii")
+
+
+def test_lsc_rgbcct_light_reads_short_white_packet():
+    """The strip reports white mode as 7 bytes: brightness, colour temp."""
+    _, light = _lsc_light({"20": True, "61": _b64(0, 0, 0, 20, 0, 50, 0)})
+
+    assert light.color_mode == ColorMode.COLOR_TEMP
+    assert light.brightness == 128
+    assert light.color_temp_kelvin == 2700
+    assert light.hs_color is None
+
+
+def test_lsc_rgbcct_light_reads_cool_white_packet():
+    """Colour temperature 100 % is the coolest white."""
+    _, light = _lsc_light({"20": True, "61": _b64(0, 0, 0, 20, 0, 10, 100)})
+
+    assert light.brightness == 26
+    assert light.color_temp_kelvin == 6500
+
+
+def test_lsc_rgbcct_light_ignores_truncated_packets():
+    """A colour packet shorter than 9 bytes, or a white one shorter than 7,
+    is not decoded."""
+    _, light = _lsc_light({"20": True, "61": _b64(0, 1, 0, 20, 0, 0, 240)})
+    assert light.color_mode == ColorMode.UNKNOWN
+    assert light.brightness is None
+    assert light.hs_color is None
+
+    _, light = _lsc_light({"20": True, "61": _b64(0, 0, 0, 20, 0, 50)})
+    assert light.color_mode == ColorMode.UNKNOWN
+    assert light.color_temp_kelvin is None
+
+
+@pytest.mark.asyncio
+async def test_lsc_rgbcct_light_turn_on_without_settings_only_switches_on():
+    """Turning on without settings keeps the strip's own last setting."""
+    mock_device, light = _lsc_light({"20": False, "61": _b64(0, 0, 0, 20, 0, 50, 0)})
+
+    await light.async_turn_on()
+
+    mock_device.async_set_properties.assert_called_once_with({"20": True})
+
+
+@pytest.mark.asyncio
+async def test_lsc_rgbcct_light_turn_on_without_settings_when_on():
+    """Turning on an already-on strip without settings sends nothing."""
+    mock_device, light = _lsc_light({"20": True, "61": _b64(0, 0, 0, 20, 0, 50, 0)})
+
+    await light.async_turn_on()
+
+    mock_device.async_set_properties.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_lsc_rgbcct_light_brightness_in_white_mode():
+    """Brightness alone in white mode keeps the colour temperature."""
+    mock_device, light = _lsc_light({"20": True, "61": _b64(0, 0, 0, 20, 0, 100, 100)})
+
+    await light.async_turn_on(brightness=128)
+
+    sent = mock_device.async_set_properties.call_args[0][0]
+    assert base64.b64decode(sent["61"]) == bytes([0, 0, 0, 20, 0, 50, 100])
+    assert "20" not in sent
+
+
+@pytest.mark.asyncio
+async def test_lsc_rgbcct_light_brightness_in_colour_mode():
+    """Brightness alone in colour mode keeps hue and saturation."""
+    mock_device, light = _lsc_light(
+        {"20": True, "61": _b64(0, 1, 0, 20, 0, 0, 240, 100, 100)}
+    )
+
+    await light.async_turn_on(brightness=128)
+
+    sent = mock_device.async_set_properties.call_args[0][0]
+    assert base64.b64decode(sent["61"]) == bytes([0, 1, 0, 20, 0, 0, 240, 100, 50])
+
+
+@pytest.mark.asyncio
+async def test_lsc_rgbcct_light_colour_from_short_white_packet():
+    """Switching from a 7-byte white packet to colour sends 9 bytes."""
+    mock_device, light = _lsc_light({"20": True, "61": _b64(0, 0, 0, 20, 0, 50, 0)})
+
+    await light.async_turn_on(hs_color=(300, 80))
+
+    sent = mock_device.async_set_properties.call_args[0][0]
+    # brightness is kept from the white setting (50 %)
+    assert base64.b64decode(sent["61"]) == bytes([0, 1, 0, 20, 0, 1, 44, 80, 50])
+
+
+@pytest.mark.asyncio
+async def test_lsc_rgbcct_light_turn_on_without_paint_data():
+    """Without any DP61 value yet, a default header is used."""
+    mock_device, light = _lsc_light({"20": False})
+
+    await light.async_turn_on(color_temp_kelvin=2700, brightness=1)
+
+    sent = mock_device.async_set_properties.call_args[0][0]
+    assert sent["20"] is True
+    # brightness never goes below 1 %
+    assert base64.b64decode(sent["61"]) == bytes([0, 0, 0, 20, 0, 1, 0])
+
+
+def test_lsc_rgbcct_light_reads_app_colour_mode():
+    """The Smart Life app sends colours with mode 2; same layout as mode 1."""
+    _, light = _lsc_light({"20": True, "61": _b64(0, 2, 0, 20, 0, 1, 14, 75, 98)})
+
+    assert light.color_mode == ColorMode.HS
+    assert light.hs_color == (270, 75)
+    assert light.brightness == 250
+    assert light.color_temp_kelvin is None
+
+
+@pytest.mark.asyncio
+async def test_lsc_rgbcct_light_brightness_after_app_colour():
+    """Brightness alone after an app colour keeps the hue, sends mode 1."""
+    mock_device, light = _lsc_light(
+        {"20": True, "61": _b64(0, 2, 0, 20, 0, 1, 14, 75, 98)}
+    )
+
+    await light.async_turn_on(brightness=128)
+
+    sent = mock_device.async_set_properties.call_args[0][0]
+    assert base64.b64decode(sent["61"]) == bytes([0, 1, 0, 20, 0, 1, 14, 75, 50])
+
+
+def test_lsc_rgbcct_light_white_state_from_status_dps():
+    """Without DP61 (after a restart), white state comes from DP21 + DP24."""
+    _, light = _lsc_light({"20": True, "21": "white", "24": "01f400000000"})
+
+    assert light.color_mode == ColorMode.COLOR_TEMP
+    assert light.brightness == 128
+    assert light.color_temp_kelvin == 2700
+
+
+def test_lsc_rgbcct_light_colour_state_from_status_dps():
+    """Without DP61, colour state comes from DP21 + DP24 (h, s, v)."""
+    _, light = _lsc_light({"20": True, "21": "colour", "24": "010e02ee03d4"})
+
+    assert light.color_mode == ColorMode.HS
+    assert light.hs_color == (270, 75)
+    assert light.brightness == 250
+
+
+def test_lsc_rgbcct_light_hue_360_from_status_dps():
+    """Tuya hue runs 0-360; 360 is red, the same as 0."""
+    _, light = _lsc_light({"20": True, "21": "colour", "24": "016803e803e8"})
+
+    assert light.hs_color == (0, 100)
+
+
+def test_lsc_rgbcct_light_dp61_wins_over_status_dps():
+    """When DP61 is known it is used, not DP21/DP24."""
+    _, light = _lsc_light(
+        {
+            "20": True,
+            "21": "white",
+            "24": "03e803e80000",
+            "61": _b64(0, 0, 0, 20, 0, 50, 0),
+        }
+    )
+
+    assert light.brightness == 128
+    assert light.color_temp_kelvin == 2700
+
+
+def test_lsc_rgbcct_light_scene_mode_is_unknown():
+    """Scene and music modes have no colour state."""
+    _, light = _lsc_light({"20": True, "21": "scene", "24": "007803e803e8"})
+
+    assert light.color_mode == ColorMode.UNKNOWN
+    assert light.brightness is None
+
+
+@pytest.mark.asyncio
+async def test_lsc_rgbcct_light_brightness_from_status_dps():
+    """Brightness alone after a restart keeps the white from DP21 + DP24."""
+    mock_device, light = _lsc_light({"20": True, "21": "white", "24": "03e803e80000"})
+
+    await light.async_turn_on(brightness=128)
+
+    sent = mock_device.async_set_properties.call_args[0][0]
+    assert base64.b64decode(sent["61"]) == bytes([0, 0, 0, 20, 0, 50, 100])
+
+
+@pytest.mark.asyncio
+async def test_lsc_rgbcct_light_white_only_through_paint_data():
+    """White is sent through DP61 only: the strip ignores DP22/DP23 and
+    reads DP24 as HSV colour."""
+    mock_device, light = _lsc_light({"20": True, "21": "colour", "24": "00f003e803e8"})
+
+    await light.async_turn_on(color_temp_kelvin=6500)
+
+    sent = mock_device.async_set_properties.call_args[0][0]
+    assert set(sent) == {"61"}
+    assert base64.b64decode(sent["61"]) == bytes([0, 0, 0, 20, 0, 100, 100])
+
+
+def test_lsc_rgbcct_light_effects_from_color_mode():
+    """Scene and music stay available as effects through DP21."""
+    _, light = _lsc_light({"20": True, "21": "scene", "24": "007803e803e8"})
+
+    assert set(light.effect_list) == {"Scene", "Music", "off"}
+    assert light.effect == "Scene"
+
+
+@pytest.mark.asyncio
+async def test_lsc_rgbcct_light_turn_on_effect():
+    """An effect alone is set through DP21, as for other lights."""
+    mock_device, light = _lsc_light({"20": True, "21": "white", "24": "03e803e80000"})
+
+    await light.async_turn_on(effect="Music")
+
+    mock_device.async_set_properties.assert_called_once_with({"21": "music"})
+
+
+def test_light_for_config_without_paint_data():
+    """Lights without a paint_data dp keep the generic light class."""
+    config = TuyaEntityConfig(
+        Mock(),
+        {"entity": "light", "dps": [{"id": "1", "name": "switch", "type": "boolean"}]},
+    )
+
+    assert type(_light_for_config(Mock(), config)) is TuyaLocalLight

@@ -34,8 +34,15 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         async_add_entities,
         config,
         "light",
-        TuyaLocalLight,
+        _light_for_config,
     )
+
+
+def _light_for_config(device, config):
+    """Create the light entity, choosing the class from the dps in config."""
+    if config.find_dps("paint_data"):
+        return LSCRGBCCTLight(device, config)
+    return TuyaLocalLight(device, config)
 
 
 def _ha_brightness_to_dp_value(ha_brightness, dp_range):
@@ -605,3 +612,225 @@ class TuyaLocalLight(TuyaLocalEntity, LightEntity):
             await self._effect_dps.async_set_value(self._device, "off")
         else:
             raise NotImplementedError()
+
+
+class LSCRGBCCTLight(TuyaLocalLight):
+    """Light controlled through a paint data dp (LSC RGBIC+CCTIC LED strip).
+
+    Used for lights whose config has a paint_data dp. The LSC strip ignores
+    writes to DP22 (brightness) and DP23 (colour temperature) and reads
+    anything written to DP24 as HSV colour, so white can only be set through
+    DP61 (paint data, base64). Its length depends on the mode:
+
+    colour (9 bytes): 00 01 00 14 00 HH HH SS VV   (the app also uses mode 02)
+        hue (2 bytes, 0-359), saturation (0-100), brightness (0-100)
+    white (7 bytes):  00 00 00 14 00 BB TT
+        brightness (0-100), colour temperature (0 = warm, 100 = cool)
+
+    The strip accepts a 9-byte white packet, but reports the 7-byte form a
+    few seconds later, so both lengths must be read.
+
+    The strip leaves DP61 out of its status, so after a restart or reconnect
+    the state is read from the color_mode dp (DP21: white/colour) and the
+    rgbhsv dp (DP24, hex), which the strip reports in both modes: colour as
+    HHHH SSSS VVVV (hue 0-360, saturation and value 0-1000), white as
+    BBBB TTTT 0000 (brightness and temperature 0-1000). DP61 is used again as
+    soon as the strip reports it.
+
+    Effects (scene, music) are left to TuyaLocalLight, through DP21.
+    """
+
+    MODE_WHITE = 0x00
+    MODE_COLOUR = 0x01  # sent by this integration
+    # The Smart Life app also sends mode 0x02 for colours, same layout
+    COLOUR_MODES = (0x01, 0x02)
+    WHITE_LENGTH = 7
+    COLOUR_LENGTH = 9
+    DEFAULT_HEADER = bytes([0x00, 0x00, 0x00, 0x14, 0x00])
+    MIN_KELVIN = 2700
+    MAX_KELVIN = 6500
+
+    def __init__(self, device: TuyaLocalDevice, config: TuyaEntityConfig):
+        super().__init__(device, config)
+        self._paint_data_dps = config.find_dps("paint_data")
+        self._attr_min_color_temp_kelvin = self.MIN_KELVIN
+        self._attr_max_color_temp_kelvin = self.MAX_KELVIN
+        self._attr_supported_color_modes = {ColorMode.COLOR_TEMP, ColorMode.HS}
+
+    def _paint_data(self):
+        """Return the current DP61 bytes, or an equivalent packet rebuilt
+        from DP21/DP24, or None if neither is usable."""
+        data = None
+        if self._paint_data_dps:
+            data = self._paint_data_dps.decoded_value(self._device)
+        if data:
+            if len(data) >= self.COLOUR_LENGTH and data[1] in self.COLOUR_MODES:
+                return data
+            if len(data) >= self.WHITE_LENGTH and data[1] == self.MODE_WHITE:
+                return data
+        return self._status_data()
+
+    def _status_data(self):
+        """Rebuild a DP61-style packet from DP21 (mode) and DP24 (data)."""
+        if not self._color_mode_dps or not self._rgbhsv_dps:
+            return None
+        mode = self._device.get_property(self._color_mode_dps.id)
+        raw = self._rgbhsv_dps.decoded_value(self._device)
+        if not raw:
+            return None
+        if mode == "colour" and len(raw) >= 6:
+            h = int.from_bytes(raw[0:2], "big") % 360  # Tuya hue is 0-360
+            s = min(100, round(int.from_bytes(raw[2:4], "big") / 10))
+            v = min(100, round(int.from_bytes(raw[4:6], "big") / 10))
+            return self.DEFAULT_HEADER[0:1] + bytes(
+                [self.MODE_COLOUR, *self.DEFAULT_HEADER[2:5], h >> 8, h & 0xFF, s, v]
+            )
+        if mode == "white" and len(raw) >= 4:
+            b = min(100, round(int.from_bytes(raw[0:2], "big") / 10))
+            t = min(100, round(int.from_bytes(raw[2:4], "big") / 10))
+            return self.DEFAULT_HEADER[0:1] + bytes(
+                [self.MODE_WHITE, *self.DEFAULT_HEADER[2:5], b, t]
+            )
+        return None
+
+    def _header(self, data):
+        """Bytes 0-4 of a packet, keeping the device's own values if known."""
+        if data:
+            return bytes(data[0:5])
+        return self.DEFAULT_HEADER
+
+    @staticmethod
+    def _percent(brightness):
+        """HA brightness (0-255) to device percent (1-100)."""
+        return max(1, min(100, round(brightness * 100 / 255)))
+
+    @property
+    def supported_color_modes(self):
+        return self._attr_supported_color_modes
+
+    @property
+    def color_mode(self):
+        """Return the color mode of the light."""
+        data = self._paint_data()
+        if data is None:
+            return ColorMode.UNKNOWN
+        if data[1] in self.COLOUR_MODES:
+            return ColorMode.HS
+        return ColorMode.COLOR_TEMP
+
+    @property
+    def brightness(self):
+        """Get the current brightness of the light."""
+        data = self._paint_data()
+        if data is None:
+            return None
+        if data[1] in self.COLOUR_MODES:
+            return round(data[8] * 255 / 100)
+        return round(data[5] * 255 / 100)
+
+    @property
+    def color_temp_kelvin(self):
+        """Return the color temperature in kelvin."""
+        data = self._paint_data()
+        if data is None or data[1] != self.MODE_WHITE:
+            return None
+        ct_percent = min(100, data[6])
+        return round(
+            self.MIN_KELVIN + ct_percent / 100 * (self.MAX_KELVIN - self.MIN_KELVIN)
+        )
+
+    @property
+    def hs_color(self):
+        """Get the current hs color of the light."""
+        data = self._paint_data()
+        if data is None or data[1] not in self.COLOUR_MODES:
+            return None
+        return ((data[5] << 8) | data[6], data[7])
+
+    def _colour_packet(self, data, hs, brightness):
+        """Build a 9-byte colour packet."""
+        header = self._header(data)
+        h = int(hs[0]) % 360
+        s = max(0, min(100, int(hs[1])))
+        return bytes(
+            [
+                header[0],
+                self.MODE_COLOUR,
+                *header[2:5],
+                (h >> 8) & 0xFF,
+                h & 0xFF,
+                s,
+                self._percent(brightness),
+            ]
+        )
+
+    def _white_packet(self, data, kelvin, brightness):
+        """Build a 7-byte white packet."""
+        header = self._header(data)
+        ct = round(
+            (kelvin - self.MIN_KELVIN) / (self.MAX_KELVIN - self.MIN_KELVIN) * 100
+        )
+        ct = max(0, min(100, ct))
+        return bytes(
+            [
+                header[0],
+                self.MODE_WHITE,
+                *header[2:5],
+                self._percent(brightness),
+                ct,
+            ]
+        )
+
+    async def async_turn_on(self, **params):
+        """Turn on the light with specified parameters."""
+        if ATTR_EFFECT in params and not (
+            {ATTR_HS_COLOR, ATTR_COLOR_TEMP_KELVIN, ATTR_BRIGHTNESS} & params.keys()
+        ):
+            # Effects are emulated through the color_mode dp, as before
+            await super().async_turn_on(**params)
+            return
+
+        data = self._paint_data()
+        packet = None
+
+        if ATTR_HS_COLOR in params:
+            brightness = params.get(ATTR_BRIGHTNESS, self.brightness or 255)
+            packet = self._colour_packet(data, params[ATTR_HS_COLOR], brightness)
+
+        elif ATTR_COLOR_TEMP_KELVIN in params:
+            brightness = params.get(ATTR_BRIGHTNESS, self.brightness or 255)
+            packet = self._white_packet(
+                data, params[ATTR_COLOR_TEMP_KELVIN], brightness
+            )
+
+        elif ATTR_BRIGHTNESS in params:
+            brightness = params[ATTR_BRIGHTNESS]
+            if data is not None and data[1] in self.COLOUR_MODES:
+                packet = self._colour_packet(data, self.hs_color, brightness)
+            else:
+                packet = self._white_packet(
+                    data, self.color_temp_kelvin or self.MAX_KELVIN, brightness
+                )
+
+        settings = {}
+        if packet is not None and self._paint_data_dps:
+            settings = self._paint_data_dps.get_values_to_set(
+                self._device, self._paint_data_dps.encode_value(packet)
+            )
+
+        # Without colour or brightness, only switch on: the strip keeps its
+        # last colour/white setting itself.
+        if self._switch_dps and not self.is_on:
+            settings.update(
+                self._switch_dps.get_values_to_set(self._device, True, settings)
+            )
+
+        if settings:
+            await self._device.async_set_properties(settings)
+
+    async def async_turn_off(self):
+        """Turn off the light."""
+        if self._switch_dps:
+            await self._switch_dps.async_set_value(self._device, False)
+        else:
+            await super().async_turn_off()
